@@ -12,6 +12,9 @@
                 <div class="span12 ">
                     <h4>IO Connection Settings</h4>
                 </div>
+                <div class="control-group span12 text-warning"
+                     role="alert"
+                     data-bind="visible: IOSWarnings, text: IOSWarnings"></div>
                 <span class="text-error" data-bind="visible: SIO_Port()===undefined">You must save basic connection settings before you can connect.</span>
                 <div class="control-group span12 ">
                     <div class="controls span11 ">

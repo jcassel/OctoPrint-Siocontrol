@@ -9,6 +9,11 @@ from octoprint.util import fqfn
 
 from . import Connection
 
+LONG_PRESS_UNSUPPORTED_WARNING = (
+    "Firmware does not support long-press input types. LP selections are configured "
+    "as normal inputs, so they will not wait for a long press."
+)
+
 #import sys
 #import threading
 #import time
@@ -34,6 +39,17 @@ class SiocontrolPlugin(
         self.IOSWarnings = ""
         self.conn = None  # Connection.Connection(self)
         return
+
+    def set_long_press_compatibility_warning(self, supported):
+        warnings = [
+            warning
+            for warning in (self.IOSWarnings or "").splitlines()
+            if warning.strip()
+            and warning != LONG_PRESS_UNSUPPORTED_WARNING
+        ]
+        if not supported:
+            warnings.append(LONG_PRESS_UNSUPPORTED_WARNING)
+        self.IOSWarnings = "\n".join(warnings)
 
     def get_template_vars(self):
         avalIOSI = [

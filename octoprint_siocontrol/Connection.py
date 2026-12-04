@@ -35,6 +35,11 @@ IO_TYPE_IDS = {
     "active_lp_in_high": 3,
     "active_lp_in_low": 4,
 }
+LONG_PRESS_INPUT_FALLBACKS = {
+    "active_lp_in_high": "active_in_high",
+    "active_lp_in_low": "active_in_low",
+}
+IO_TYPE_CAPABILITY_TIMEOUT_SECONDS = 5
 
 
 class Connection:
@@ -61,6 +66,8 @@ class Connection:
         self.commandQueue = []
         self.ioTypeSyncState = None
         self.expectedIOTypeConfiguration = None
+        self.supportsLongPressInputs = None
+        self.ioTypeCapabilityStartedAt = None
         self.enableCommandQueue = False
         self.deviceIsCompatible = False
 
@@ -72,12 +79,61 @@ class Connection:
         self.send("VC")
 
     def configure_io_types(self):
-        configurations = self._settings.get(["sio_configurations"]) or []
-        if not configurations or not self.is_connected():
+        if not self.is_connected():
             return
 
+        self.ioTypeSyncState = "capabilities"
+        self.supportsLongPressInputs = None
+        self.ioTypeCapabilityStartedAt = None
+        self.send("TC")
+
+    def _parse_io_type_constants(self, io_type_report):
+        if not io_type_report.startswith("TC "):
+            return None
+
+        type_constants = {}
+        try:
+            for token in io_type_report[3:].split(","):
+                if not token:
+                    continue
+                type_name, type_id = token.split(":", 1)
+                type_constants[type_name] = int(type_id)
+        except (ValueError, TypeError):
+            self._logger.error("Invalid IO type constants from SIO: %s", io_type_report)
+            return None
+        return type_constants
+
+    def _handle_io_type_capabilities(self, type_constants):
+        self.supportsLongPressInputs = (
+            type_constants is not None
+            and type_constants.get("LP_INPUT") == IO_TYPE_IDS["active_lp_in_high"]
+            and type_constants.get("LP_INPUT_PULLUP")
+            == IO_TYPE_IDS["active_lp_in_low"]
+        )
+        self.ioTypeCapabilityStartedAt = None
+
+        if self.supportsLongPressInputs:
+            self._logger.info("SIO firmware supports long-press input types.")
+        else:
+            self._logger.warning(
+                "SIO firmware does not report long-press input types; configured long-press inputs will use normal input modes."
+            )
+        self.plugin.set_long_press_compatibility_warning(
+            self.supportsLongPressInputs
+        )
         self.ioTypeSyncState = "reading"
         self.send("IOT")
+
+    def _fallback_from_missing_io_type_capabilities(self):
+        if self.ioTypeSyncState != "capabilities":
+            return
+
+        if self.commandQueue and self.commandQueue[0] == b"TC\n":
+            self.commandQueue.pop(0)
+        self._logger.warning(
+            "Timed out waiting for SIO type capabilities; treating long-press input types as unsupported."
+        )
+        self._handle_io_type_capabilities(None)
 
     def _parse_io_type_report(self, io_type_report):
         type_tokens = io_type_report[3:].split(",")
@@ -132,7 +188,13 @@ class Connection:
 
         updated_types = current_types[:]
         for io_index, mode in configured_modes.items():
-            updated_types[io_index] = IO_TYPE_IDS[mode]
+            effective_mode = mode
+            if (
+                not self.supportsLongPressInputs
+                and mode in LONG_PRESS_INPUT_FALLBACKS
+            ):
+                effective_mode = LONG_PRESS_INPUT_FALLBACKS[mode]
+            updated_types[io_index] = IO_TYPE_IDS[effective_mode]
 
         if updated_types == current_types:
             self.ioTypeSyncState = None
@@ -254,7 +316,7 @@ class Connection:
                     self.IODeviceInitialize()
                     if self.deviceIsCompatible is True:
                         self.plugin.IOStatus = "Connected"
-                        self.plugin.IOWarnings = " "
+                        self.plugin.IOSWarnings = ""
                         self._logger.debug("Starting read thread...")
                         self.startCommThreads()
                         self.configure_io_types()
@@ -339,6 +401,14 @@ class Connection:
         while self.is_connected and self.readThreadStop is False:
             try:
                 time.sleep(0.125)
+                if (
+                    self.ioTypeSyncState == "capabilities"
+                    and self.ioTypeCapabilityStartedAt is not None
+                    and time.monotonic() - self.ioTypeCapabilityStartedAt
+                    >= IO_TYPE_CAPABILITY_TIMEOUT_SECONDS
+                ):
+                    self._fallback_from_missing_io_type_capabilities()
+
                 if self.enableCommandQueue is True and len(self.commandQueue) > 0:
                     self.pauseReadThread = True
                     if len(self.commandQueue) > 1 and pauseWasSent is False:
@@ -348,6 +418,11 @@ class Connection:
                         pauseWasSent = True
                     else:
                         command = self.commandQueue[0]
+                        if (
+                            command == b"TC\n"
+                            and self.ioTypeCapabilityStartedAt is None
+                        ):
+                            self.ioTypeCapabilityStartedAt = time.monotonic()
                         serialConnection.write(command)
                         self._logger.debug("SOI Sent:{}".format(command))
 
@@ -363,6 +438,12 @@ class Connection:
                             pcommand = self.commandQueue.pop(0)
                             self._logger.debug("Poped Command: %s" % pcommand)
                             # errorCount = 0
+                        elif (
+                            command == b"TC\n"
+                            and line.startswith("DG:ERR: bad cmnd[TC]")
+                        ):
+                            self.commandQueue.pop(0)
+                            self._handle_io_type_capabilities(None)
 
                 else:
                     if pauseWasSent is True:
@@ -464,6 +545,13 @@ class Connection:
                                 self.expectedIOTypeConfiguration = None
                             errorCount = 0
 
+                        elif line.startswith("TC"):
+                            if self.ioTypeSyncState == "capabilities":
+                                self._handle_io_type_capabilities(
+                                    self._parse_io_type_constants(line)
+                                )
+                            errorCount = 0
+
                         elif line[:2] == "DG":  # Debug Message
                             self._logger.debug("IO sent debug message: {}".format(line))
                             errorCount = 0
@@ -472,9 +560,6 @@ class Connection:
                             errorCount = 0
                         elif line[:2] == "XT":  # this is an extended message set. Liklely from a custom change in the firmware or maybe to support a sub PlugIn
                             self._logger.debug("IO Responded with Extened message response: {}".format(line))
-                            errorCount = 0
-                        elif line[:2] == "TC":  # IO type descriptors
-                            self._logger.debug("IO Responded with IO Desciptors information: {}".format(line))
                             errorCount = 0
                         else:
                             self._logger.debug("IO reported an unexpected data line: {}".format(line))  # error?

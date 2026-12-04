@@ -56,14 +56,14 @@ As you add SIO configurations they will appear on the side bar for interaction a
 - Select if device an Input or an Output and what is its active state.
   - Out_HIGH means that this Pin is an output and its resting state is LOW. When turned on, it will go HIGH (To V+).
   - In_LOW means that this is an input and its resting state is HiGH. When it is turned on it will go LOW(To ground).
-  - LP_In_HIGH and LP_In_LOW are long-press inputs. The plugin configures these firmware modes when it connects; the input must remain active for the firmware's long-press duration before it is reported active.
+  - LP_In_HIGH and LP_In_LOW are long-press inputs. Firmware with LP type support reports them active only after the configured hold duration. If the connected firmware does not report those types, the plugin warns and configures the LP selection as its matching normal input mode instead.
 - select if IO point should be on or off by default after/on startup.(Only applies to Outputs)
   - Off would mean that no command will be sent to the IO after start up. 
   - On would cause a command to set the Pin to its active level after start up of OctoPrint.
 
 
 ### Note:
-Configuration of an IO Point makes it accessible in the sideNav. It is ok if the IO Point is used by other integrations like PSUControl. When the plugin connects, it synchronizes each configured pin's firmware type with its selected Active As mode (input, pull-up input, output, or long-press input) and saves changed types on the controller. Unconfigured pins retain their current firmware types. Ensure the firmware supports the LP input type IDs. The official example firmware repositories have general instructions on configuring IO types either in device code or in the README.
+Configuration of an IO Point makes it accessible in the sideNav. It is ok if the IO Point is used by other integrations like PSUControl. When the plugin connects, it synchronizes each configured pin's firmware type with its selected Active As mode and saves changed types on the controller. Unconfigured pins retain their current firmware types. The plugin queries the firmware's available type constants; if either LP type is unavailable or the query times out, it warns and configures LP selections as normal `INPUT`/`INPUT_PULLUP` modes. In that fallback, input actions happen immediately on state change, without a long-press delay. The plugin does not emulate long-press behavior. The official example firmware repositories have general instructions on configuring IO types either in device code or in the README.
 
 IO Point numbers and configurations must match the IO device firmware setup. The [OctoPrint-Serial IO Board](https://www.tindie.com/products/softwaresedge/octoprint-serial-io-kit/) offered on Tindie has 2 relays, 1 Status LED, 4 designated inputs and 6 other IO points that can be setup as either inputs or outputs. 
 
