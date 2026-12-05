@@ -27,6 +27,21 @@ except ImportError:
 regex_serial_devices = re.compile(r"^(?:ttyUSB|ttyACM|tty\.usb|cu\.|cuaU|ttyS|rfcomm).*")
 """Regex used to filter out valid tty devices"""
 
+IO_TYPE_IDS = {
+    "active_in_high": 0,
+    "active_in_low": 2,
+    "active_out_high": 1,
+    "active_out_low": 1,
+    "active_lp_in_high": 3,
+    "active_lp_in_low": 4,
+}
+LONG_PRESS_INPUT_FALLBACKS = {
+    "active_lp_in_high": "active_in_high",
+    "active_lp_in_low": "active_in_low",
+}
+IO_TYPE_CAPABILITY_TIMEOUT_SECONDS = 5
+IO_TYPE_SAVE_TIMEOUT_SECONDS = 15
+
 
 class Connection:
     def __init__(self, plugin):
@@ -50,6 +65,17 @@ class Connection:
         self.boxExtrusionOffset = 0
         self.IOCount = 0
         self.commandQueue = []
+        self.ioTypeSyncState = None
+        self.currentIOTypeConfiguration = None
+        self.supportsLongPressInputs = None
+        self.ioTypeCapabilityStartedAt = None
+        self.ioTypeSaveState = None
+        self.ioTypeSaveExpected = None
+        self.ioTypeSaveConfigurations = None
+        self.ioTypeSaveMessage = ""
+        self.ioTypeSaveResult = ""
+        self.ioTypeSaveStartedAt = None
+        self.ioTypeSaveQueuedCommands = []
         self.enableCommandQueue = False
         self.deviceIsCompatible = False
 
@@ -59,6 +85,220 @@ class Connection:
 
     def getVersionCompatibilty(self):
         self.send("VC")
+
+    def query_io_type_capabilities(self):
+        if not self.is_connected():
+            return
+
+        self.ioTypeSyncState = "capabilities"
+        self.supportsLongPressInputs = None
+        self.ioTypeCapabilityStartedAt = None
+        self.send("TC")
+
+    def _parse_io_type_constants(self, io_type_report):
+        if not io_type_report.startswith("TC "):
+            return None
+
+        type_constants = {}
+        try:
+            for token in io_type_report[3:].split(","):
+                if not token:
+                    continue
+                type_name, type_id = token.split(":", 1)
+                type_constants[type_name] = int(type_id)
+        except (ValueError, TypeError):
+            self._logger.error("Invalid IO type constants from SIO: %s", io_type_report)
+            return None
+        return type_constants
+
+    def _handle_io_type_capabilities(self, type_constants):
+        self.supportsLongPressInputs = (
+            type_constants is not None
+            and type_constants.get("LP_INPUT") == IO_TYPE_IDS["active_lp_in_high"]
+            and type_constants.get("LP_INPUT_PULLUP")
+            == IO_TYPE_IDS["active_lp_in_low"]
+        )
+        self.ioTypeCapabilityStartedAt = None
+
+        if self.supportsLongPressInputs:
+            self._logger.info("SIO firmware supports long-press input types.")
+        else:
+            self._logger.warning(
+                "SIO firmware does not report long-press input types; configured long-press inputs will use normal input modes."
+            )
+        self.plugin.set_long_press_compatibility_warning(
+            self.supportsLongPressInputs
+        )
+        self.ioTypeSyncState = "reading"
+        self.send("IOT")
+
+    def _fallback_from_missing_io_type_capabilities(self):
+        if self.ioTypeSyncState != "capabilities":
+            return
+
+        if self.commandQueue and self.commandQueue[0] == b"TC\n":
+            self.commandQueue.pop(0)
+        self._logger.warning(
+            "Timed out waiting for SIO type capabilities; treating long-press input types as unsupported."
+        )
+        self._handle_io_type_capabilities(None)
+
+    def _parse_io_type_report(self, io_type_report):
+        type_tokens = io_type_report[3:].split(",")
+        if type_tokens and type_tokens[-1] == "":
+            type_tokens.pop()
+        try:
+            return [int(type_token) for type_token in type_tokens]
+        except ValueError:
+            self._logger.error("Invalid IO type report from SIO: %s", io_type_report)
+            return None
+
+    def _build_configured_io_types(self, configurations, current_types):
+        configured_modes = {}
+        for configuration in configurations:
+            if not isinstance(configuration, dict):
+                self._logger.error(
+                    "Invalid IO configuration in SIO settings: %s", configuration
+                )
+                return None
+
+            mode = configuration.get("active_mode")
+            if not isinstance(mode, str) or mode not in IO_TYPE_IDS:
+                continue
+            try:
+                io_index = int(configuration["pin"])
+            except (KeyError, TypeError, ValueError):
+                self._logger.error(
+                    "Invalid IO pin in SIO configuration: %s", configuration
+                )
+                return None
+
+            if io_index < 0:
+                continue
+            if io_index >= len(current_types):
+                self._logger.error(
+                    "Configured SIO IO%d is out of range; firmware reports %d IO points.",
+                    io_index,
+                    len(current_types),
+                )
+                return None
+
+            previous_mode = configured_modes.get(io_index)
+            if previous_mode is not None and previous_mode != mode:
+                self._logger.error(
+                    "Conflicting active modes configured for SIO IO%d; skipping IO type update.",
+                    io_index,
+                )
+                return None
+            configured_modes[io_index] = mode
+
+        updated_types = current_types[:]
+        for io_index, mode in configured_modes.items():
+            effective_mode = mode
+            if (
+                not self.supportsLongPressInputs
+                and mode in LONG_PRESS_INPUT_FALLBACKS
+            ):
+                effective_mode = LONG_PRESS_INPUT_FALLBACKS[mode]
+            updated_types[io_index] = IO_TYPE_IDS[effective_mode]
+
+        return updated_types
+
+    def save_io_types(self, configurations):
+        if not self.is_connected():
+            return False, "Connect to the SIO controller before saving its I/O map."
+        if not isinstance(configurations, list):
+            return False, "The I/O configuration must be a list."
+        if self.ioTypeSaveState is not None:
+            return False, "An I/O map save is already in progress."
+        if self.currentIOTypeConfiguration is None:
+            return False, "The firmware's current I/O map has not been received yet."
+        if self.commandQueue:
+            return False, "Wait for pending SIO commands to finish before saving."
+
+        updated_types = self._build_configured_io_types(
+            configurations, self.currentIOTypeConfiguration
+        )
+        if updated_types is None:
+            return False, "The I/O configuration is invalid; the firmware was not changed."
+
+        self.ioTypeSaveExpected = updated_types
+        self.ioTypeSaveConfigurations = configurations
+        self.ioTypeSaveStartedAt = time.monotonic()
+        self.ioTypeSaveQueuedCommands = []
+        self.ioTypeSaveMessage = "Applying and saving the I/O map to firmware EEPROM..."
+        self.ioTypeSaveResult = "in_progress"
+
+        if updated_types == self.currentIOTypeConfiguration:
+            self.ioTypeSaveState = "saving"
+            self._queue_io_type_save_command("SIO")
+        else:
+            self.ioTypeSaveState = "applying"
+            config_string = ",".join(
+                "{:02d}".format(type_id) for type_id in updated_types
+            )
+            self._queue_io_type_save_command("CIO {}".format(config_string))
+
+        return True, self.ioTypeSaveMessage
+
+    def _queue_io_type_save_command(self, command):
+        queued_command = "{}\n".format(command).encode()
+        self.ioTypeSaveQueuedCommands.append(queued_command)
+        self.send(command)
+
+    def _finish_io_type_save(self, success, message):
+        configurations = self.ioTypeSaveConfigurations
+        self.ioTypeSaveState = None
+        self.ioTypeSaveExpected = None
+        self.ioTypeSaveConfigurations = None
+        self.ioTypeSaveStartedAt = None
+        self.ioTypeSaveQueuedCommands = []
+
+        if success:
+            previous_configurations = self._settings.get(["sio_configurations"])
+            try:
+                self._settings.set(["sio_configurations"], configurations)
+                self._settings.save()
+            except Exception:
+                self._settings.set(
+                    ["sio_configurations"], previous_configurations
+                )
+                self._logger.exception(
+                    "Firmware saved the I/O map, but OctoPrint could not save its I/O configuration."
+                )
+                self.ioTypeSaveMessage = (
+                    "Firmware EEPROM was updated, but OctoPrint could not save its "
+                    "I/O configuration. Check the OctoPrint log."
+                )
+                self.ioTypeSaveResult = "failure"
+                return
+
+        self.ioTypeSaveMessage = message
+        self.ioTypeSaveResult = "success" if success else "failure"
+
+    def _handle_io_type_save_report(self, reported_types):
+        if reported_types is None:
+            self._finish_io_type_save(
+                False, "Could not read the firmware I/O map; the save failed."
+            )
+            return
+
+        self.currentIOTypeConfiguration = reported_types
+        if reported_types != self.ioTypeSaveExpected:
+            self._finish_io_type_save(
+                False,
+                "The firmware I/O map did not match the requested configuration. "
+                "The map was not saved to EEPROM.",
+            )
+            return
+
+        if self.ioTypeSaveState == "verifying_ram":
+            self.ioTypeSaveState = "saving"
+            self._queue_io_type_save_command("SIO")
+        elif self.ioTypeSaveState == "verifying_eeprom":
+            self._finish_io_type_save(
+                True, "I/O map saved to OctoPrint and firmware EEPROM."
+            )
 
     def IODeviceInitialize(self):
         self.serialConn.reset_input_buffer()
@@ -136,6 +376,10 @@ class Connection:
                     checkingCompatibility = False
 
     def disconnect(self):
+        if self.ioTypeSaveState is not None:
+            self._finish_io_type_save(
+                False, "SIO disconnected before the I/O map save completed."
+            )
         self.commandQueue = []  # empty command queue
         self._logger.info("cleared Command queue")
         while self.serialConn.is_open:
@@ -162,14 +406,22 @@ class Connection:
 
                 if self.serialConn.is_open:
                     self.commandQueue = []
+                    self.ioTypeSyncState = None
+                    self.currentIOTypeConfiguration = None
+                    self.ioTypeSaveState = None
+                    self.ioTypeSaveExpected = None
+                    self.ioTypeSaveConfigurations = None
+                    self.ioTypeSaveStartedAt = None
+                    self.ioTypeSaveQueuedCommands = []
                     self._logger.debug("cleared Command queue")
                     self._connected = True
                     self.IODeviceInitialize()
                     if self.deviceIsCompatible is True:
                         self.plugin.IOStatus = "Connected"
-                        self.plugin.IOWarnings = " "
+                        self.plugin.IOSWarnings = ""
                         self._logger.debug("Starting read thread...")
                         self.startCommThreads()
+                        self.query_io_type_capabilities()
                     else:
                         self.plugin.IOStatus = "SIO device incompatible"
                         self._logger.info("SIO device incompatible")
@@ -243,7 +495,8 @@ class Connection:
             self._printer.commands(["M112"])
 
     def send(self, data):
-        self.commandQueue.append("{}\n".format(data).encode())  # f"{data}\n".encode()
+        command = "{}\n".format(data).encode()
+        self.commandQueue.append(command)
         self._logger.debug("Queueing Command: %s" % data)
 
     def write_thread(self, serialConnection):
@@ -251,6 +504,31 @@ class Connection:
         while self.is_connected and self.readThreadStop is False:
             try:
                 time.sleep(0.125)
+                if (
+                    self.ioTypeSaveState is not None
+                    and self.ioTypeSaveStartedAt is not None
+                    and time.monotonic() - self.ioTypeSaveStartedAt
+                    >= IO_TYPE_SAVE_TIMEOUT_SECONDS
+                ):
+                    self.commandQueue = [
+                        queued_command
+                        for queued_command in self.commandQueue
+                        if queued_command not in self.ioTypeSaveQueuedCommands
+                    ]
+                    self._finish_io_type_save(
+                        False,
+                        "Timed out waiting for the firmware to apply and verify the "
+                        "I/O map. Check firmware compatibility and the OctoPrint log.",
+                    )
+
+                if (
+                    self.ioTypeSyncState == "capabilities"
+                    and self.ioTypeCapabilityStartedAt is not None
+                    and time.monotonic() - self.ioTypeCapabilityStartedAt
+                    >= IO_TYPE_CAPABILITY_TIMEOUT_SECONDS
+                ):
+                    self._fallback_from_missing_io_type_capabilities()
+
                 if self.enableCommandQueue is True and len(self.commandQueue) > 0:
                     self.pauseReadThread = True
                     if len(self.commandQueue) > 1 and pauseWasSent is False:
@@ -260,6 +538,11 @@ class Connection:
                         pauseWasSent = True
                     else:
                         command = self.commandQueue[0]
+                        if (
+                            command == b"TC\n"
+                            and self.ioTypeCapabilityStartedAt is None
+                        ):
+                            self.ioTypeCapabilityStartedAt = time.monotonic()
                         serialConnection.write(command)
                         self._logger.debug("SOI Sent:{}".format(command))
 
@@ -274,7 +557,27 @@ class Connection:
                         if line[:2] == "OK" and command != "EIO-NoPop":
                             pcommand = self.commandQueue.pop(0)
                             self._logger.debug("Poped Command: %s" % pcommand)
+                            if pcommand in self.ioTypeSaveQueuedCommands:
+                                self.ioTypeSaveQueuedCommands.remove(pcommand)
+                            if (
+                                pcommand.startswith(b"CIO ")
+                                and self.ioTypeSaveState == "applying"
+                            ):
+                                self.ioTypeSaveState = "verifying_ram"
+                                self._queue_io_type_save_command("IOT")
+                            elif (
+                                pcommand == b"SIO\n"
+                                and self.ioTypeSaveState == "saving"
+                            ):
+                                self.ioTypeSaveState = "verifying_eeprom"
+                                self._queue_io_type_save_command("IOT")
                             # errorCount = 0
+                        elif (
+                            command == b"TC\n"
+                            and line.startswith("DG:ERR: bad cmnd[TC]")
+                        ):
+                            self.commandQueue.pop(0)
+                            self._handle_io_type_capabilities(None)
 
                 else:
                     if pauseWasSent is True:
@@ -356,6 +659,23 @@ class Connection:
 
                         elif line[:2] == "IT":  # IO type List
                             self._logger.debug("IO Type list recieved: {}".format(line))
+                            reported_types = self._parse_io_type_report(line)
+                            if self.ioTypeSaveState in (
+                                "verifying_ram",
+                                "verifying_eeprom",
+                            ):
+                                self._handle_io_type_save_report(reported_types)
+                            else:
+                                self.currentIOTypeConfiguration = reported_types
+                                if self.ioTypeSyncState == "reading":
+                                    self.ioTypeSyncState = None
+                            errorCount = 0
+
+                        elif line.startswith("TC"):
+                            if self.ioTypeSyncState == "capabilities":
+                                self._handle_io_type_capabilities(
+                                    self._parse_io_type_constants(line)
+                                )
                             errorCount = 0
 
                         elif line[:2] == "DG":  # Debug Message
@@ -366,9 +686,6 @@ class Connection:
                             errorCount = 0
                         elif line[:2] == "XT":  # this is an extended message set. Liklely from a custom change in the firmware or maybe to support a sub PlugIn
                             self._logger.debug("IO Responded with Extened message response: {}".format(line))
-                            errorCount = 0
-                        elif line[:2] == "TC":  # IO type descriptors
-                            self._logger.debug("IO Responded with IO Desciptors information: {}".format(line))
                             errorCount = 0
                         else:
                             self._logger.debug("IO reported an unexpected data line: {}".format(line))  # error?

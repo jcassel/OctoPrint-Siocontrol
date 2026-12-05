@@ -9,6 +9,11 @@ from octoprint.util import fqfn
 
 from . import Connection
 
+LONG_PRESS_UNSUPPORTED_WARNING = (
+    "Firmware does not support long-press input types. LP selections are configured "
+    "as normal inputs, so they will not wait for a long press."
+)
+
 #import sys
 #import threading
 #import time
@@ -34,6 +39,17 @@ class SiocontrolPlugin(
         self.IOSWarnings = ""
         self.conn = None  # Connection.Connection(self)
         return
+
+    def set_long_press_compatibility_warning(self, supported):
+        warnings = [
+            warning
+            for warning in (self.IOSWarnings or "").splitlines()
+            if warning.strip()
+            and warning != LONG_PRESS_UNSUPPORTED_WARNING
+        ]
+        if not supported:
+            warnings.append(LONG_PRESS_UNSUPPORTED_WARNING)
+        self.IOSWarnings = "\n".join(warnings)
 
     def get_template_vars(self):
         avalIOSI = [
@@ -273,6 +289,7 @@ class SiocontrolPlugin(
             getPorts="",
             getIOCounts="",
             getStatusMessage="",
+            saveIoConfiguration=["sio_configurations"],
             connectIO=["port", "baudRate", "si"],
         )
 
@@ -297,7 +314,34 @@ class SiocontrolPlugin(
             return flask.jsonify(self.IOStatus)
 
         if command == "getStatusMessage":
-            return flask.jsonify(self.IOStatus, self.IOSWarnings)
+            return flask.jsonify(
+                self.IOStatus,
+                self.IOSWarnings,
+                self.conn.ioTypeSaveMessage if self.conn else "",
+                bool(self.conn and self.conn.ioTypeSaveState is not None),
+                self.conn.ioTypeSaveResult if self.conn else "",
+            )
+
+        if command == "saveIoConfiguration":
+            if not Permissions.SETTINGS.can():
+                return flask.jsonify(
+                    accepted=False,
+                    in_progress=False,
+                    message="You do not have permission to change plugin settings.",
+                )
+            if self.conn is None:
+                return flask.jsonify(
+                    accepted=False,
+                    in_progress=False,
+                    message="Connect to the SIO controller before saving its I/O map.",
+                )
+
+            accepted, message = self.conn.save_io_types(data["sio_configurations"])
+            return flask.jsonify(
+                accepted=accepted,
+                in_progress=accepted,
+                message=message,
+            )
 
         if command == "getPorts":
             avalPorts = self.get_AvaliblePorts()
@@ -419,8 +463,6 @@ class SiocontrolPlugin(
     def on_settings_save(self, data):
 
         octoprint.plugin.SettingsPlugin.on_settings_save(self, data)
-
-        # should do direct IO configuration sends here.
 
         comChanged = True
         if "IOPort" in data:
@@ -622,6 +664,12 @@ class SiocontrolPlugin(
                 if self.IOCurrent is not None and pin < len(self.IOCurrent):
                     if pin < 0:
                         status.append("")
+                    elif configuration["active_mode"] == "active_lp_in_low":
+                        pstatus = "off" if self.IOCurrent[pin] == "1" else "on"
+                        status.append(pstatus)
+                    elif configuration["active_mode"] == "active_lp_in_high":
+                        pstatus = "on" if self.IOCurrent[pin] == "1" else "off"
+                        status.append(pstatus)
                     elif configuration["active_mode"] == "active_in_low":
                         pstatus = "off" if self.IOCurrent[pin] == "1" else "on"
                         status.append(pstatus)
