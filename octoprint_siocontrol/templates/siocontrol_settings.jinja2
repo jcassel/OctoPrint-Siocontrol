@@ -126,6 +126,9 @@
             <div id="siocontrol_IO_Configuration" class="tab-pane">
                 <div class="control-group span12">   
                     <h4>IO Configuration</h4>
+                    <div class="control-group text-info"
+                         role="status"
+                         data-bind="visible: IOConfigurationSaveMessage, text: IOConfigurationSaveMessage"></div>
                     <div class="row-fluid">
                     Add a row below for each IO point you wish to monitor or control.
                     Each row represents a digital IO point.
@@ -189,7 +192,13 @@
                     </div>
 
                     <div class="row-fluid" >
-                        <div class="offset11 span1">
+                        <div class="offset8 span3">
+                            <button class="btn btn-warning"
+                                    data-bind="click: saveIoConfiguration, enable: IOStatusMessage() === 'Connected' && !IOConfigurationSaveInProgress()">
+                                Save to EEPROM
+                            </button>
+                        </div>
+                        <div class="span1">
                             <a title="Add SIO Configuration" class="btn btn-primary" data-bind="click: addSioConfiguration"><i class="icon-plus"></i></a>
                         </div>
                     </div>

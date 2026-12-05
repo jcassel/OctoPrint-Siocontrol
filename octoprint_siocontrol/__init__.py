@@ -289,6 +289,7 @@ class SiocontrolPlugin(
             getPorts="",
             getIOCounts="",
             getStatusMessage="",
+            saveIoConfiguration=["sio_configurations"],
             connectIO=["port", "baudRate", "si"],
         )
 
@@ -313,7 +314,34 @@ class SiocontrolPlugin(
             return flask.jsonify(self.IOStatus)
 
         if command == "getStatusMessage":
-            return flask.jsonify(self.IOStatus, self.IOSWarnings)
+            return flask.jsonify(
+                self.IOStatus,
+                self.IOSWarnings,
+                self.conn.ioTypeSaveMessage if self.conn else "",
+                bool(self.conn and self.conn.ioTypeSaveState is not None),
+                self.conn.ioTypeSaveResult if self.conn else "",
+            )
+
+        if command == "saveIoConfiguration":
+            if not Permissions.SETTINGS.can():
+                return flask.jsonify(
+                    accepted=False,
+                    in_progress=False,
+                    message="You do not have permission to change plugin settings.",
+                )
+            if self.conn is None:
+                return flask.jsonify(
+                    accepted=False,
+                    in_progress=False,
+                    message="Connect to the SIO controller before saving its I/O map.",
+                )
+
+            accepted, message = self.conn.save_io_types(data["sio_configurations"])
+            return flask.jsonify(
+                accepted=accepted,
+                in_progress=accepted,
+                message=message,
+            )
 
         if command == "getPorts":
             avalPorts = self.get_AvaliblePorts()
@@ -435,8 +463,6 @@ class SiocontrolPlugin(
     def on_settings_save(self, data):
 
         octoprint.plugin.SettingsPlugin.on_settings_save(self, data)
-
-        # should do direct IO configuration sends here.
 
         comChanged = True
         if "IOPort" in data:

@@ -40,6 +40,7 @@ LONG_PRESS_INPUT_FALLBACKS = {
     "active_lp_in_low": "active_in_low",
 }
 IO_TYPE_CAPABILITY_TIMEOUT_SECONDS = 5
+IO_TYPE_SAVE_TIMEOUT_SECONDS = 15
 
 
 class Connection:
@@ -65,9 +66,16 @@ class Connection:
         self.IOCount = 0
         self.commandQueue = []
         self.ioTypeSyncState = None
-        self.expectedIOTypeConfiguration = None
+        self.currentIOTypeConfiguration = None
         self.supportsLongPressInputs = None
         self.ioTypeCapabilityStartedAt = None
+        self.ioTypeSaveState = None
+        self.ioTypeSaveExpected = None
+        self.ioTypeSaveConfigurations = None
+        self.ioTypeSaveMessage = ""
+        self.ioTypeSaveResult = ""
+        self.ioTypeSaveStartedAt = None
+        self.ioTypeSaveQueuedCommands = []
         self.enableCommandQueue = False
         self.deviceIsCompatible = False
 
@@ -78,7 +86,7 @@ class Connection:
     def getVersionCompatibilty(self):
         self.send("VC")
 
-    def configure_io_types(self):
+    def query_io_type_capabilities(self):
         if not self.is_connected():
             return
 
@@ -145,16 +153,17 @@ class Connection:
             self._logger.error("Invalid IO type report from SIO: %s", io_type_report)
             return None
 
-    def _apply_configured_io_types(self, current_types):
-        if current_types is None:
-            self.ioTypeSyncState = None
-            return
-
-        configurations = self._settings.get(["sio_configurations"]) or []
+    def _build_configured_io_types(self, configurations, current_types):
         configured_modes = {}
         for configuration in configurations:
+            if not isinstance(configuration, dict):
+                self._logger.error(
+                    "Invalid IO configuration in SIO settings: %s", configuration
+                )
+                return None
+
             mode = configuration.get("active_mode")
-            if mode not in IO_TYPE_IDS:
+            if not isinstance(mode, str) or mode not in IO_TYPE_IDS:
                 continue
             try:
                 io_index = int(configuration["pin"])
@@ -162,8 +171,7 @@ class Connection:
                 self._logger.error(
                     "Invalid IO pin in SIO configuration: %s", configuration
                 )
-                self.ioTypeSyncState = None
-                return
+                return None
 
             if io_index < 0:
                 continue
@@ -173,8 +181,7 @@ class Connection:
                     io_index,
                     len(current_types),
                 )
-                self.ioTypeSyncState = None
-                return
+                return None
 
             previous_mode = configured_modes.get(io_index)
             if previous_mode is not None and previous_mode != mode:
@@ -182,8 +189,7 @@ class Connection:
                     "Conflicting active modes configured for SIO IO%d; skipping IO type update.",
                     io_index,
                 )
-                self.ioTypeSyncState = None
-                return
+                return None
             configured_modes[io_index] = mode
 
         updated_types = current_types[:]
@@ -196,16 +202,103 @@ class Connection:
                 effective_mode = LONG_PRESS_INPUT_FALLBACKS[mode]
             updated_types[io_index] = IO_TYPE_IDS[effective_mode]
 
-        if updated_types == current_types:
-            self.ioTypeSyncState = None
+        return updated_types
+
+    def save_io_types(self, configurations):
+        if not self.is_connected():
+            return False, "Connect to the SIO controller before saving its I/O map."
+        if not isinstance(configurations, list):
+            return False, "The I/O configuration must be a list."
+        if self.ioTypeSaveState is not None:
+            return False, "An I/O map save is already in progress."
+        if self.currentIOTypeConfiguration is None:
+            return False, "The firmware's current I/O map has not been received yet."
+        if self.commandQueue:
+            return False, "Wait for pending SIO commands to finish before saving."
+
+        updated_types = self._build_configured_io_types(
+            configurations, self.currentIOTypeConfiguration
+        )
+        if updated_types is None:
+            return False, "The I/O configuration is invalid; the firmware was not changed."
+
+        self.ioTypeSaveExpected = updated_types
+        self.ioTypeSaveConfigurations = configurations
+        self.ioTypeSaveStartedAt = time.monotonic()
+        self.ioTypeSaveQueuedCommands = []
+        self.ioTypeSaveMessage = "Applying and saving the I/O map to firmware EEPROM..."
+        self.ioTypeSaveResult = "in_progress"
+
+        if updated_types == self.currentIOTypeConfiguration:
+            self.ioTypeSaveState = "saving"
+            self._queue_io_type_save_command("SIO")
+        else:
+            self.ioTypeSaveState = "applying"
+            config_string = ",".join(
+                "{:02d}".format(type_id) for type_id in updated_types
+            )
+            self._queue_io_type_save_command("CIO {}".format(config_string))
+
+        return True, self.ioTypeSaveMessage
+
+    def _queue_io_type_save_command(self, command):
+        queued_command = "{}\n".format(command).encode()
+        self.ioTypeSaveQueuedCommands.append(queued_command)
+        self.send(command)
+
+    def _finish_io_type_save(self, success, message):
+        configurations = self.ioTypeSaveConfigurations
+        self.ioTypeSaveState = None
+        self.ioTypeSaveExpected = None
+        self.ioTypeSaveConfigurations = None
+        self.ioTypeSaveStartedAt = None
+        self.ioTypeSaveQueuedCommands = []
+
+        if success:
+            previous_configurations = self._settings.get(["sio_configurations"])
+            try:
+                self._settings.set(["sio_configurations"], configurations)
+                self._settings.save()
+            except Exception:
+                self._settings.set(
+                    ["sio_configurations"], previous_configurations
+                )
+                self._logger.exception(
+                    "Firmware saved the I/O map, but OctoPrint could not save its I/O configuration."
+                )
+                self.ioTypeSaveMessage = (
+                    "Firmware EEPROM was updated, but OctoPrint could not save its "
+                    "I/O configuration. Check the OctoPrint log."
+                )
+                self.ioTypeSaveResult = "failure"
+                return
+
+        self.ioTypeSaveMessage = message
+        self.ioTypeSaveResult = "success" if success else "failure"
+
+    def _handle_io_type_save_report(self, reported_types):
+        if reported_types is None:
+            self._finish_io_type_save(
+                False, "Could not read the firmware I/O map; the save failed."
+            )
             return
 
-        config_string = ",".join("{:02d}".format(type_id) for type_id in updated_types)
-        self.expectedIOTypeConfiguration = updated_types
-        self.ioTypeSyncState = "verifying"
-        self.send("CIO {}".format(config_string))
-        self.send("SIO")
-        self.send("IOT")
+        self.currentIOTypeConfiguration = reported_types
+        if reported_types != self.ioTypeSaveExpected:
+            self._finish_io_type_save(
+                False,
+                "The firmware I/O map did not match the requested configuration. "
+                "The map was not saved to EEPROM.",
+            )
+            return
+
+        if self.ioTypeSaveState == "verifying_ram":
+            self.ioTypeSaveState = "saving"
+            self._queue_io_type_save_command("SIO")
+        elif self.ioTypeSaveState == "verifying_eeprom":
+            self._finish_io_type_save(
+                True, "I/O map saved to OctoPrint and firmware EEPROM."
+            )
 
     def IODeviceInitialize(self):
         self.serialConn.reset_input_buffer()
@@ -283,6 +376,10 @@ class Connection:
                     checkingCompatibility = False
 
     def disconnect(self):
+        if self.ioTypeSaveState is not None:
+            self._finish_io_type_save(
+                False, "SIO disconnected before the I/O map save completed."
+            )
         self.commandQueue = []  # empty command queue
         self._logger.info("cleared Command queue")
         while self.serialConn.is_open:
@@ -310,7 +407,12 @@ class Connection:
                 if self.serialConn.is_open:
                     self.commandQueue = []
                     self.ioTypeSyncState = None
-                    self.expectedIOTypeConfiguration = None
+                    self.currentIOTypeConfiguration = None
+                    self.ioTypeSaveState = None
+                    self.ioTypeSaveExpected = None
+                    self.ioTypeSaveConfigurations = None
+                    self.ioTypeSaveStartedAt = None
+                    self.ioTypeSaveQueuedCommands = []
                     self._logger.debug("cleared Command queue")
                     self._connected = True
                     self.IODeviceInitialize()
@@ -319,7 +421,7 @@ class Connection:
                         self.plugin.IOSWarnings = ""
                         self._logger.debug("Starting read thread...")
                         self.startCommThreads()
-                        self.configure_io_types()
+                        self.query_io_type_capabilities()
                     else:
                         self.plugin.IOStatus = "SIO device incompatible"
                         self._logger.info("SIO device incompatible")
@@ -393,7 +495,8 @@ class Connection:
             self._printer.commands(["M112"])
 
     def send(self, data):
-        self.commandQueue.append("{}\n".format(data).encode())  # f"{data}\n".encode()
+        command = "{}\n".format(data).encode()
+        self.commandQueue.append(command)
         self._logger.debug("Queueing Command: %s" % data)
 
     def write_thread(self, serialConnection):
@@ -401,6 +504,23 @@ class Connection:
         while self.is_connected and self.readThreadStop is False:
             try:
                 time.sleep(0.125)
+                if (
+                    self.ioTypeSaveState is not None
+                    and self.ioTypeSaveStartedAt is not None
+                    and time.monotonic() - self.ioTypeSaveStartedAt
+                    >= IO_TYPE_SAVE_TIMEOUT_SECONDS
+                ):
+                    self.commandQueue = [
+                        queued_command
+                        for queued_command in self.commandQueue
+                        if queued_command not in self.ioTypeSaveQueuedCommands
+                    ]
+                    self._finish_io_type_save(
+                        False,
+                        "Timed out waiting for the firmware to apply and verify the "
+                        "I/O map. Check firmware compatibility and the OctoPrint log.",
+                    )
+
                 if (
                     self.ioTypeSyncState == "capabilities"
                     and self.ioTypeCapabilityStartedAt is not None
@@ -437,6 +557,20 @@ class Connection:
                         if line[:2] == "OK" and command != "EIO-NoPop":
                             pcommand = self.commandQueue.pop(0)
                             self._logger.debug("Poped Command: %s" % pcommand)
+                            if pcommand in self.ioTypeSaveQueuedCommands:
+                                self.ioTypeSaveQueuedCommands.remove(pcommand)
+                            if (
+                                pcommand.startswith(b"CIO ")
+                                and self.ioTypeSaveState == "applying"
+                            ):
+                                self.ioTypeSaveState = "verifying_ram"
+                                self._queue_io_type_save_command("IOT")
+                            elif (
+                                pcommand == b"SIO\n"
+                                and self.ioTypeSaveState == "saving"
+                            ):
+                                self.ioTypeSaveState = "verifying_eeprom"
+                                self._queue_io_type_save_command("IOT")
                             # errorCount = 0
                         elif (
                             command == b"TC\n"
@@ -525,24 +659,16 @@ class Connection:
 
                         elif line[:2] == "IT":  # IO type List
                             self._logger.debug("IO Type list recieved: {}".format(line))
-                            if self.ioTypeSyncState == "reading":
-                                self._apply_configured_io_types(
-                                    self._parse_io_type_report(line)
-                                )
-                            elif self.ioTypeSyncState == "verifying":
-                                reported_types = self._parse_io_type_report(line)
-                                if reported_types != self.expectedIOTypeConfiguration:
-                                    self._logger.error(
-                                        "SIO IO type verification failed; expected %s, received %s.",
-                                        self.expectedIOTypeConfiguration,
-                                        reported_types,
-                                    )
-                                else:
-                                    self._logger.info(
-                                        "SIO I/O type configuration verified."
-                                    )
-                                self.ioTypeSyncState = None
-                                self.expectedIOTypeConfiguration = None
+                            reported_types = self._parse_io_type_report(line)
+                            if self.ioTypeSaveState in (
+                                "verifying_ram",
+                                "verifying_eeprom",
+                            ):
+                                self._handle_io_type_save_report(reported_types)
+                            else:
+                                self.currentIOTypeConfiguration = reported_types
+                                if self.ioTypeSyncState == "reading":
+                                    self.ioTypeSyncState = None
                             errorCount = 0
 
                         elif line.startswith("TC"):

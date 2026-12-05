@@ -21,6 +21,8 @@ $(function () {
         self.SIO_Ports = ko.observableArray();
         self.IOStatusMessage = ko.observable('Ready');
         self.IOSWarnings = ko.observable('');
+        self.IOConfigurationSaveMessage = ko.observable('');
+        self.IOConfigurationSaveInProgress = ko.observable(false);
 
         self.SIO_SI = 3001;
 
@@ -195,13 +197,59 @@ $(function () {
             self.sioScriptAlignments.remove(alignments);
         };
 
-        self.getStatusMessage = function () {
+        self.getStatusMessage = function (callback) {
             OctoPrint.simpleApiCommand("siocontrol", "getStatusMessage", {}).then(function (status) {
                 self.IOStatusMessage(status[0]);
                 self.IOSWarnings(status[1]);
+                self.IOConfigurationSaveMessage(status[2] || '');
+                self.IOConfigurationSaveInProgress(!!status[3]);
+                if (callback) {
+                    callback(status[4] || '');
+                }
             });
 
 
+        };
+
+        self.pollIoConfigurationSaveStatus = function (configurations) {
+            self.getStatusMessage(function (result) {
+                if (result === "success") {
+                    self.settingsViewModel.settings.plugins.siocontrol.sio_configurations(
+                        configurations
+                    );
+                }
+                if (self.IOConfigurationSaveInProgress()) {
+                    setTimeout(function () {
+                        self.pollIoConfigurationSaveStatus(configurations);
+                    }, 500);
+                }
+            });
+        };
+
+        self.saveIoConfiguration = function () {
+            if (self.IOConfigurationSaveInProgress()) {
+                return;
+            }
+
+            var configurations = ko.toJS(self.sioConfigurations());
+            self.IOConfigurationSaveMessage("Requesting firmware I/O map save...");
+            self.IOConfigurationSaveInProgress(true);
+
+            OctoPrint.simpleApiCommand("siocontrol", "saveIoConfiguration", {
+                sio_configurations: configurations
+            }).then(function (response) {
+                self.IOConfigurationSaveMessage(response.message);
+                self.IOConfigurationSaveInProgress(!!response.in_progress);
+                if (response.in_progress) {
+                    self.pollIoConfigurationSaveStatus(configurations);
+                }
+            }).fail(function (response) {
+                var message = response.responseJSON && response.responseJSON.message;
+                self.IOConfigurationSaveMessage(
+                    message || "Could not save the I/O configuration."
+                );
+                self.IOConfigurationSaveInProgress(false);
+            });
         };
 
         self.connectIO = function () {
